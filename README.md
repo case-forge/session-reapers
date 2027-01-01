@@ -1,35 +1,44 @@
 # session-reapers
 
-Host session hygiene for a single-owner box reached from several devices.
-Reapers that each keep only the least-idle client attachment of their own kind
-on the whole box and close the rest, regardless of which device or IP it came
-from, plus the client and server setup that makes reaching the box easy.
-A mosh/ssh login reaper and a multiplexer reaper (zellij, tmux, screen) run on
-the box; `client/` and `server/` set up the machine you connect from and to.
+Closes the terminal sessions you left open on your other devices.
 
-- **`scripts/mosh-session-reaper.sh`** — contests `mosh`/`ssh` login
-  sessions (found from the processes that hold them open). Never touches a local console or graphical login.
-- **`scripts/zellij-session-reaper.sh`** — contests `zellij attach` client
-  processes directly (via their controlling tty), independent of which
-  protocol carried the connection. Never touches the zellij daemon itself or
-  any pane running under it — only closes the stale viewport.
+If you reach one Linux machine from a desktop, a laptop and a phone, old connections pile up. An old one can also spoil the new one: zellij sizes a shared session to fit every screen attached to it, so a small laptop you forgot about squashes the view on your big monitor.
 
-## Why two reapers, not one
+Every five minutes, session-reapers keeps the connection you used last and closes the rest. Your zellij, tmux or screen session, and everything running in it, carries on.
 
-They watch different things for a reason: a zellij session doesn't resize to
-fit whichever client is actually being looked at, so a stale mosh/SSH
-attachment left open on another device keeps a shared zellij session clamped
-to that device's terminal size. `mosh-session-reaper.sh` fixes that at the
-login-session layer; `zellij-session-reaper.sh` fixes the same problem at the
-zellij-client layer for anyone attaching straight into an already-running
-zellij session (e.g. over a plain SSH exec with no login session of its own).
-Run either alone or both together. `mux-session-reaper.sh` does the zellij job
-for tmux and screen too; use it or the zellij one, not both.
+> [!WARNING]
+> **It is made for one person with several devices.** If other people log in to the same machine, it will close their sessions too. Raise the `KEEP` settings to allow for them, or don't install it there.
+
+## What it closes
+
+| Script | Closes | Never touches |
+| --- | --- | --- |
+| `mosh-session-reaper.sh` | Old mosh and SSH logins | Logins at the machine itself, or over remote desktop |
+| `mux-session-reaper.sh` | Old zellij, tmux and screen windows, including one open on the machine itself | The session behind the window, and its panes |
+
+Use either one or both.
+
+Anything you started in an old login outside zellij, tmux or screen normally ends with that login. So does an SSH tunnel it was holding open.
+
+You may not need the second script for tmux. Since version 3.1, tmux sizes a session to the device you used last.
 
 ## Install
 
-Each script is a standalone root-run oneshot, deployed to `/usr/local/sbin`
-and driven by a systemd timer:
+On the Linux machine you connect to:
+
+```sh
+git clone https://github.com/case-forge/session-reapers.git
+cd session-reapers
+```
+
+See what would be closed first. This closes nothing:
+
+```sh
+sudo MOSH_REAPER_DRY_RUN=1 scripts/mosh-session-reaper.sh
+sudo MUX_REAPER_DRY_RUN=1 scripts/mux-session-reaper.sh
+```
+
+If a script prints nothing, it found nothing to close. Then install both:
 
 ```sh
 sudo install -o root -g root -m 0755 scripts/mosh-session-reaper.sh /usr/local/sbin/
@@ -39,15 +48,12 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now mosh-session-reaper.timer mux-session-reaper.timer
 ```
 
-Closing starts within five minutes. To see first what would be closed, run each
-script with its dry-run setting, which closes nothing:
+It needs systemd, GNU `stat` and the procps version of `ps`. It does not run on Alpine, macOS or BSD.
 
-```sh
-sudo MOSH_REAPER_DRY_RUN=1 scripts/mosh-session-reaper.sh
-sudo MUX_REAPER_DRY_RUN=1 scripts/mux-session-reaper.sh
-```
+<details>
+<summary>Uninstall</summary>
 
-To uninstall:
+If you used [private mode](#allow-ssh-only-over-a-private-network), run `sudo server/access-mode.sh open` first.
 
 ```sh
 sudo systemctl disable --now mosh-session-reaper.timer mux-session-reaper.timer
@@ -55,194 +61,134 @@ sudo rm -f /etc/systemd/system/{mosh,mux}-session-reaper.{service,timer}
 sudo rm -f /usr/local/sbin/{mosh,mux}-session-reaper.sh /etc/default/{mosh,mux}-session-reaper
 sudo systemctl daemon-reload
 ```
+</details>
 
-If you used access mode, run `server/access-mode.sh open` before removing it.
+## Settings
 
-## Configure
+It works without any. To change something, create the file and put one setting on each line, such as `MOSH_REAPER_KEEP=2`. Comments need a line of their own. If a value is wrong, the script stops and closes nothing.
 
-A bad value is refused and nothing is closed. Put comments on their own line:
-systemd treats one at the end of a line as part of the value.
+**Logins**, in `/etc/default/mosh-session-reaper`:
 
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MOSH_REAPER_KEEP` | `1` | How many logins to keep. |
+| `MOSH_REAPER_RANK` | `idle` | `idle` keeps the login you typed in last. `newest` keeps the latest login, so connecting from another device closes the old one even if you were just using it. |
+| `MOSH_REAPER_MIN_AGE_TO_WIN` | `0` | Ignores logins younger than this many seconds. |
+| `MOSH_REAPER_PROTOS` | `mosh,ssh` | Set it to `mosh` or `ssh` to leave the other kind alone. |
+| `MOSH_REAPER_ENABLED` | `1` | `0` turns it off. |
 
-Each reaps by default once installed; the settings are for
-narrowing or disabling reaping on a box that doesn't fit the single-owner
-assumption below.
+Set `MOSH_REAPER_MIN_AGE_TO_WIN=120` if you use `newest`, or if scripts also connect to the machine over SSH. Otherwise a script's connection could be kept instead of yours.
 
-`/etc/default/mosh-session-reaper` (read via `EnvironmentFile=-`, so a
-missing file is harmless):
+**zellij, tmux and screen**, in `/etc/default/mux-session-reaper`:
 
-- `MOSH_REAPER_ENABLED=0` — disable entirely.
-- `MOSH_REAPER_KEEP=N` — raise the survivor count above 1 for a box with N
-  legitimate concurrent users.
-- `MOSH_REAPER_PROTOS=mosh` — restrict the contest to mosh only. One way to
-  handle a box that is simultaneously a human's interactive desktop *and* an
-  automation target: a short-lived agent SSH connection is always 0s idle
-  and otherwise wins the survivor slot away from the human's real mosh
-  attachment. See `MOSH_REAPER_MIN_AGE_TO_WIN` below for the alternative
-  that lets both protocols contest together instead of excluding ssh.
-- `MOSH_REAPER_MIN_AGE_TO_WIN=N` — a connection younger than `N` seconds
-  (its own process age, not idle time) can neither win the survivor slot nor
-  be reaped; it just sits out that tick. Fixes the same desktop-plus-
-  automation-target problem as restricting `PROTOS` to mosh-only, without
-  giving up ssh in the contest: a short-lived automation connection almost
-  never stays open past a couple of minutes, so it's simply never old enough
-  to compete. A human who just switched devices is briefly protected too,
-  but the stale old session they left behind was already eligible and gets
-  reaped the moment the new one clears the floor and out-ranks it on idle --
-  so the device-switch resize behaviour (see "Why two reapers, not one") is
-  delayed by at most `N` seconds, not lost. Default `0` (no change from the
-  original instant-decide behaviour). Use this or `PROTOS=mosh`, not
-  necessarily both.
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MUX_REAPER_MUXES` | `zellij,tmux` | Which programs to check. Add `screen` if you use it, unless you start it with `screen -D -m`. |
+| `MUX_REAPER_KEEP` | `1` | How many windows to keep for each program. |
+| `MUX_REAPER_MIN_AGE` | `30` | Ignores windows younger than this many seconds. |
+| `MUX_REAPER_ENABLED` | `1` | `0` turns it off. |
 
-- `MOSH_REAPER_RANK=newest` — the most recent login wins instead of the least
-  idle one, so signing in from another device ends the login left open on the
-  first. Set `MOSH_REAPER_MIN_AGE_TO_WIN` with it (120 is a good start), so a
-  short automation connection never counts as the newest. Default `idle`.
+Each program is counted separately, so a tmux window never closes a zellij one.
 
-`/etc/default/zellij-session-reaper` (same shape):
+`zellij-session-reaper.sh` does the same job for zellij alone, with `ZELLIJ_REAPER_KEEP` and `ZELLIJ_REAPER_ENABLED` in `/etc/default/zellij-session-reaper`. Install that one or `mux-session-reaper.sh`, not both.
 
-- `ZELLIJ_REAPER_ENABLED=0` — disable entirely.
-- `ZELLIJ_REAPER_KEEP=N` — raise the survivor count for a box with N
-  legitimate concurrent zellij attachments.
+## Set up your other devices
 
-## Client setup (the machine you connect from)
+The setup script lets you type `ssh hub` or `mosh hub` instead of an address. It makes an SSH key, installs it on each machine you list, and adds their names to your SSH config.
 
-`client/session-reapers-setup HOSTS_FILE` reads one `alias address user [port]`
-line per host (see `client/hosts.example`), writes the ssh config entries, and
-in key mode makes one ed25519 key, installs it on every host and can add a
-`keychain` line so the passphrase is typed once per boot. After it, `ssh NAME`
-and `mosh NAME` work.
+Run it on the device you connect from:
 
-- `--auth key` (default) or `--auth password`: password mode writes only the
-  host entries; it makes and installs no key and changes no server setting.
-- `--fido2`: an `ed25519-sk` key, resident on the token, PIN and touch required.
-  Under WSL the token must be attached with `usbipd-win` first.
-- `--dry-run` prints everything and writes nothing. An existing key is never
-  overwritten; only the marked block of `~/.ssh/config` is ever rewritten.
+1. Copy `client/hosts.example` to a file called `hosts`. Put one machine on each line: name, address, user and, if it isn't 22, the port.
 
-The reapers themselves do not care how a session logged in: they look at
-the processes that hold a login open, so password, key, FIDO2 and overlay-network logins are all counted alike.
-Sessions with no source IP (a console, a graphical seat) are never touched.
+   ```
+   hub   100.64.0.10   alice
+   ```
 
-## Access mode (the machine you connect to)
+2. Run the script. To see what it would do first, add `--dry-run` (`-DryRun` on Windows).
 
-`server/access-mode.sh open|private|status|confirm`, as root.
+   ```sh
+   client/session-reapers-setup hosts
+   ```
 
-- `open`: ssh and mosh answer on every address.
-- `private [--iface tailscale0] [--cidr 100.64.0.0/10]`: ssh answers only on
-  this machine's address on the private network. mosh binds to the address its
-  ssh handshake used, so it follows with no firewall rule. Defaults suit
-  Tailscale; any overlay works (WireGuard, ZeroTier, Nebula, Headscale).
-- `--keys-only` also turns password logins off (do it only once a key works).
-- `private` refuses unless the private address exists and sshd would listen on
-  nothing else. It then arms a return to the earlier settings, by timer and at
-  the next reboot, that only `confirm` cancels. Run `confirm` from a new
-  session over the private address.
+   On Windows, in PowerShell:
 
-## Multiplexer reaper (zellij, tmux, screen)
+   ```powershell
+   client\session-reapers-setup.ps1 -HostsFile hosts
+   ```
 
-`scripts/mux-session-reaper.sh` keeps the N least-idle clients of each
-multiplexer and closes the rest. Only the client process is signalled; the
-multiplexer daemon and every pane keep running. It does not care how the
-client's tty was reached. Settings go in `/etc/default/mux-session-reaper`.
+It never overwrites a key you already have. In `~/.ssh/config`, it changes only its own marked section.
 
-- `MUX_REAPER_MUXES=zellij,tmux` (default); `screen` can be added. A typo is an
-  error, not a silent no-op.
-- `MUX_REAPER_KEEP=N` clients kept per multiplexer; `MUX_REAPER_MIN_AGE=30`
-  seconds a process must have lived to take part, which stops a short-lived
-  `tmux list-sessions` from winning a survivor slot; `MUX_REAPER_ENABLED=0` off.
-- Ranking is per multiplexer: a tmux client never evicts a zellij client.
-- Daemons have no controlling tty, so they can never be candidates.
-- Needs Linux with systemd (`systemd-cat`, timers), GNU `stat` and procps `ps`.
-  `zellij-session-reaper.sh` is the older zellij-only version, kept for installs
-  that already use it; do not enable both.
+| Linux and macOS | Windows | What it does |
+| --- | --- | --- |
+| `--auth password` | `-Auth password` | Adds the names only. No key is made. |
+| `--keychain` | | Asks for your key's passphrase once per restart. Needs `keychain`. |
+| `--fido2` | `-Fido2` | Makes a key that lives on a physical security key. |
+| `--check` | `-Check` | Reports whether each connection uses post-quantum key exchange. Changes nothing. |
 
-You may not need it for tmux: since 3.1 tmux sizes a session to the most
-recently active client by default, which is the problem this solves for zellij.
+`client/session-reapers-setup --help` lists the rest.
 
-## What to run where
+### Windows
 
-Call the machine you sit at **A** and the machine you log in to **B** (the
-"hub": the one that holds your sessions; a short alias such as `hub` is easy to
-pick out of a hosts file).
+Windows has no mosh of its own, so run mosh inside WSL. WSL keeps its own SSH keys and config, so run the Linux script there as well.
 
-| Step | On | Command |
-|---|---|---|
-| 1. Write the hosts file | A | copy `client/hosts.example`, one line per host |
-| 2. Make the key, write ssh config, install the key | A | `client/session-reapers-setup HOSTS` (Windows: `client/session-reapers-setup.ps1 -HostsFile HOSTS`) |
-| 3. Check key exchange | A | `... --check` (Windows: `-Check`) |
-| 4. Install the reapers | B, as root | the commands under Install |
-| 5. Optional: private-network only | B, as root | `server/access-mode.sh private`, then `confirm` from a new session |
+To keep your key loaded between restarts, Windows needs its `ssh-agent` service, which is off by default. The script turns it on if you run PowerShell as administrator. Otherwise it prints the command to run.
 
-The key and the addresses live on A and in the hosts file; nothing in this
-repository stores an address or a key.
+If you connect **to** a Windows machine as an administrator, Windows ignores your usual `authorized_keys` file and reads a shared one instead. On that machine, run this in PowerShell as administrator:
 
-## Windows
-
-Windows OpenSSH keeps two different key lists. For an ordinary user the server
-reads `~\.ssh\authorized_keys`. For a member of the Administrators group it
-reads `C:\ProgramData\ssh\administrators_authorized_keys` and ignores the
-user file, and it refuses that file unless only Administrators and SYSTEM can
-touch it. `session-reapers-setup.ps1 -InstallAdminKey KEY.pub` (elevated, on
-the Windows machine) does both steps.
-
-The `ssh-agent` service ships disabled. The script enables it when run
-elevated and otherwise prints the one command to run. Keys added with
-`ssh-add` there survive a reboot. WSL has its own `~/.ssh` and its own agent.
-Windows has no native mosh client, so mosh runs inside WSL.
-
-Windows' own `ssh.exe` (9.5 as tested) offers only `curve25519` key exchange,
-so sessions from PowerShell are not post-quantum; OpenSSH inside WSL can be.
-
-## FIDO2 keys (experimental)
-
-`--fido2` / `-Fido2` makes an `ed25519-sk` key that is stored on the token, with
-PIN and touch required. **The script's arguments are tested; a real token is
-not.** To confirm one: make the key, log in, unplug the token, confirm login
-fails. Needs OpenSSH 8.4 or later on both ends.
-
-- Windows PowerShell with Windows' OpenSSH talks to the token directly.
-- WSL cannot see a USB token unless it is attached with `usbipd-win`, which
-  must be installed separately on Windows with admin rights. This project does
-  not install it: it is a kernel-level USB driver, and installing one is the
-  owner's decision. The script prints a notice instead.
-- Apple's bundled OpenSSH has historically lacked security-key support; check
-  `ssh -Q key | grep sk`, and use Homebrew's openssh if it is missing.
-
-## Compatibility
-
-| Piece | Checked on | Not tested |
-|---|---|---|
-| login reaper | real ssh and mosh logins on Ubuntu 24.04 and 26.04, in containers | other distros |
-| multiplexer reapers | Ubuntu; tmux 3.6, zellij, screen process shapes | other distros; Alpine/BusyBox and macOS/BSD servers will not work (`ps -o etimes`, `systemd-cat`) |
-| `client/session-reapers-setup` (bash) | Ubuntu | macOS (written for bash 3.2 and BSD sed; unrun) |
-| `session-reapers-setup.ps1` | Windows PowerShell 5.1 and PowerShell 7: config and key install, with a stand-in for the server | agent enabling, `-InstallAdminKey` |
-| `server/access-mode.sh` | Ubuntu 24.04 in a container with real systemd and sshd, service and socket-activated, with restarts | a real overlay network, other distros |
-| FIDO2 | arguments only | a physical token |
-
-## The single-owner assumption
-
-Both reapers assume one person actually sits at the box interactively (with
-several devices, not several people). On a box with more than one legitimate
-concurrent user, either disable the relevant reaper or raise its `KEEP`
-value — otherwise it will evict a second person's real session, not just a
-stale attachment.
-
-## Testing
-
-```sh
-python3 -m pytest tests/
+```powershell
+client\session-reapers-setup.ps1 -InstallAdminKey KEY.pub
 ```
 
-The reaper tests run the real shipped script (not a reimplementation) against
-stubbed commands on `PATH`, in dry-run, using real short-lived PIDs so
-every "does this get reaped" assertion is checked against an actual process
-rather than an invented one.
+The SSH that comes with Windows (version 9.5 when checked) has no post-quantum key exchange. The one inside WSL can have it.
 
-## Design notes
+### Physical security keys
 
-[docs/design.md](docs/design.md) explains why the multiplexer reapers list
-processes instead of reading login records, and why they run on a timer.
+You need OpenSSH 8.4 or later on both machines. Each login asks for a PIN and a touch of the key.
+
+- **WSL** can't see a USB key until you attach it with `usbipd-win`, which you install on Windows yourself.
+- **macOS** may come with an SSH that doesn't support security keys. If `ssh -Q key | grep sk` prints nothing, install `openssh` from Homebrew.
+
+To check that it works, log in, unplug the key and try again. The second login should fail.
+
+## Allow SSH only over a private network
+
+If you use Tailscale, WireGuard or something similar, `server/access-mode.sh` can make SSH answer only on that network. mosh follows, because it uses the address SSH connected on.
+
+On the machine you connect to:
+
+```sh
+sudo server/access-mode.sh private
+```
+
+Within two minutes, open a **new** connection over the private network and run:
+
+```sh
+sudo server/access-mode.sh confirm
+```
+
+If you don't confirm, your earlier settings come back after two minutes, or at the next restart if that is sooner. A mistake can't lock you out for good.
+
+| Command | What it does |
+| --- | --- |
+| `status` | Shows the current mode. |
+| `open` | Answers on every address again. |
+| `private --iface NAME --cidr RANGE` | Uses a network other than Tailscale. |
+| `private --keys-only` | Also turns off password logins. Check that your key works first. |
+
+## What has been tested
+
+| Part | Tested on | Not tested |
+| --- | --- | --- |
+| Login reaper | Real SSH and mosh logins on Ubuntu 24.04 and 26.04, in containers | Other distributions |
+| zellij, tmux and screen reapers | Ubuntu | Other distributions |
+| Setup script for Linux and macOS | Ubuntu | macOS |
+| Setup script for Windows | PowerShell 5.1 and 7, with a stand-in for the server | Turning on `ssh-agent`, `-InstallAdminKey` |
+| Private mode | Ubuntu 24.04 in a container, including restarts | A real private network, other distributions |
+| Security keys | The commands the script runs | A physical key |
+
+To run the tests, use `python3 -m pytest tests/`.
+
+[docs/design.md](docs/design.md) explains how the scripts find old sessions.
 
 ## Licence
 
