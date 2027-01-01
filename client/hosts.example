@@ -1,0 +1,4 @@
+# alias   address         user     [port]
+# Use the private-network address (or MagicDNS name) if the server runs
+# `access-mode.sh private`; use the public address if it runs `open`.
+example   100.64.0.10     alice

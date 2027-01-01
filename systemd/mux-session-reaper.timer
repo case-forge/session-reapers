@@ -1,0 +1,15 @@
+[Unit]
+Description=Run mux-session-reaper every 5 minutes
+
+[Timer]
+# OnCalendar, not a monotonic pair: a monotonic timer that misses one re-arm
+# can stop firing while still reporting active. OnCalendar recomputes from
+# wall-clock time, so it cannot wedge that way.
+OnBootSec=5min
+OnCalendar=*:0/5
+AccuracySec=1min
+Persistent=true
+Unit=mux-session-reaper.service
+
+[Install]
+WantedBy=timers.target

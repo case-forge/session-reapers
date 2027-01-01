@@ -1,0 +1,19 @@
+[Unit]
+Description=Run zellij-session-reaper every 5 minutes
+
+[Timer]
+# OnCalendar, not the monotonic OnBootSec+OnUnitActiveSec pair -- see
+# mosh-session-reaper.timer's comment for the wedge this avoids: a monotonic
+# timer that misses one re-arm (a daemon-reload while the service happens to
+# be inactive) goes SubState=elapsed and never fires again, silently, while
+# still reporting ActiveState=active and Result=success. OnCalendar
+# recomputes from wall-clock forever, so it cannot wedge this way.
+# Persistent=true only helps OnCalendar= timers, which is why it's kept here.
+OnBootSec=5min
+OnCalendar=*:0/5
+AccuracySec=1min
+Persistent=true
+Unit=zellij-session-reaper.service
+
+[Install]
+WantedBy=timers.target

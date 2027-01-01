@@ -1,0 +1,11 @@
+[Unit]
+Description=Reap all but the N least-idle zellij client attachments, globally not per protocol
+
+[Service]
+Type=oneshot
+# Optional overrides for a box with more than one legitimate concurrent
+# attachment: ZELLIJ_REAPER_ENABLED=0 disables reaping entirely,
+# ZELLIJ_REAPER_KEEP=N raises the survivor count above the single-owner
+# default of 1. The leading "-" makes a missing file harmless.
+EnvironmentFile=-/etc/default/zellij-session-reaper
+ExecStart=/usr/local/sbin/zellij-session-reaper.sh

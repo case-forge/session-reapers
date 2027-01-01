@@ -1,0 +1,282 @@
+#!/bin/bash
+# session-reapers-setup -- run on the machine you connect FROM (laptop, WSL).
+#
+# Reads a hosts file and, for each host, writes an ssh config entry, so that
+# `ssh NAME` and `mosh NAME` just work. In key mode (the default) it also makes
+# one keypair, installs the public half on every host, and can wire up
+# keychain so the passphrase is typed once per boot. FIDO2 mode makes a
+# hardware-backed key instead.
+#
+# Hosts file, one host per line (# starts a comment):
+#     alias    address            user    [port]
+#     hub,desktop 100.64.0.10    alice
+#
+# The alias field may hold several names separated by commas; all become names
+# for the same host (`ssh hub` and `ssh desktop`).
+#
+# Only the block between the session-reapers markers in ~/.ssh/config is ever
+# rewritten; everything else in the file is left exactly as it was.
+set -euo pipefail
+
+BEGIN_MARK="# >>> session-reapers (managed; edit the hosts file, not this block) >>>"
+END_MARK="# <<< session-reapers <<<"
+
+usage() {
+    cat <<'EOF'
+usage: session-reapers-setup HOSTS_FILE [options]
+
+  --auth key|password   key (default): make/reuse a keypair, install it.
+                        password: only write the host entries; no key is made
+                        or installed and no server setting is touched.
+  --key NAME            key file name under the ssh dir (default id_ed25519_reapers)
+  --fido2               make an ed25519-sk key (needs a FIDO2 token; touch + PIN
+                        at each login; stored on the token so it can be re-read
+                        on a new laptop with `ssh-keygen -K`)
+  --no-passphrase       make the key without a passphrase (not advised)
+  --no-copy             do not run ssh-copy-id
+  --keychain            add a keychain line to the shell rc file (not for --fido2)
+  --check               do not set anything up: report, per host, whether the ssh
+                        key exchange is post-quantum (no key is sent)
+  --dry-run             print what would happen; write nothing
+  -h, --help
+Environment: SSH_DIR (default ~/.ssh), RC_FILE (default ~/.bashrc)
+EOF
+}
+
+HOSTS_FILE=""
+AUTH="key"
+KEY_NAME="id_ed25519_reapers"
+FIDO2=0
+NO_PASSPHRASE=0
+NO_COPY=0
+KEYCHAIN=0
+DRY_RUN=0
+CHECK_ONLY=0
+SSH_DIR="${SSH_DIR:-$HOME/.ssh}"
+RC_FILE="${RC_FILE:-$HOME/.bashrc}"
+
+die() { echo "session-reapers-setup: $*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --auth) [ $# -ge 2 ] || die "--auth needs a value"; AUTH="$2"; shift 2 ;;
+        --key) [ $# -ge 2 ] || die "--key needs a value"; KEY_NAME="$2"; shift 2 ;;
+        --fido2) FIDO2=1; shift ;;
+        --no-passphrase) NO_PASSPHRASE=1; shift ;;
+        --no-copy) NO_COPY=1; shift ;;
+        --keychain) KEYCHAIN=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --check) CHECK_ONLY=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) die "unknown option: $1" ;;
+        *) [ -z "$HOSTS_FILE" ] || die "only one hosts file"; HOSTS_FILE="$1"; shift ;;
+    esac
+done
+
+[ -n "$HOSTS_FILE" ] || { usage >&2; exit 2; }
+[ -r "$HOSTS_FILE" ] || die "cannot read hosts file: $HOSTS_FILE"
+case "$AUTH" in key|password) ;; *) die "--auth must be key or password" ;; esac
+[[ "$KEY_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad --key name"
+if [ "$AUTH" = "password" ] && { [ "$FIDO2" = 1 ] || [ "$KEYCHAIN" = 1 ]; }; then
+    die "--fido2 and --keychain need --auth key"
+fi
+if [ "$FIDO2" = 1 ] && [ "$KEYCHAIN" = 1 ]; then
+    die "--keychain does not apply to a FIDO2 key (the token is the second factor)"
+fi
+
+KEY_PATH="$SSH_DIR/$KEY_NAME"
+case "$KEY_PATH" in *'"'*) die "the ssh folder's path contains a double quote, which ssh config cannot hold" ;; esac
+
+# --- parse and validate the hosts file. Values go into ssh_config, so a
+# line is rejected rather than escaped if it holds anything unexpected.
+declare -a H_ALIAS=() H_ADDR=() H_USER=() H_PORT=()
+lineno=0
+while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    line="${line%$'\r'}"   # a file saved on Windows
+    line="${line%%#*}"
+    read -ra f <<<"$line"
+    [ "${#f[@]}" -gt 0 ] || continue
+    [ "${#f[@]}" -ge 3 ] && [ "${#f[@]}" -le 4 ] || die "$HOSTS_FILE:$lineno: want 'alias address user [port]'"
+    [[ "${f[0]}" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || die "$HOSTS_FILE:$lineno: bad alias"
+    [[ "${f[1]}" =~ ^[A-Za-z0-9._:-]+$ ]] || die "$HOSTS_FILE:$lineno: bad address"
+    [[ "${f[2]}" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "$HOSTS_FILE:$lineno: bad user"
+    port="${f[3]:-22}"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] \
+        || die "$HOSTS_FILE:$lineno: bad port"
+    H_ALIAS+=("${f[0]}"); H_ADDR+=("${f[1]}"); H_USER+=("${f[2]}"); H_PORT+=("$port")
+done <"$HOSTS_FILE"
+[ "${#H_ALIAS[@]}" -gt 0 ] || die "no hosts in $HOSTS_FILE"
+
+first_alias() { echo "${H_ALIAS[$1]%%,*}"; }
+
+# --- --check: report post-quantum key exchange per host. No key is offered
+# (PreferredAuthentications=none) and known_hosts is not touched.
+if [ "$CHECK_ONLY" = 1 ]; then
+    rc=0
+    # macOS has no `timeout`; ConnectTimeout still bounds the connection there.
+    limit=()
+    if command -v timeout >/dev/null 2>&1; then limit=(timeout 15); fi
+    for i in "${!H_ALIAS[@]}"; do
+        out=$(${limit[@]+"${limit[@]}"} ssh -v -p "${H_PORT[$i]}" -o BatchMode=yes -o ConnectTimeout=8 \
+            -o PreferredAuthentications=none -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o LogLevel=DEBUG1 \
+            "${H_USER[$i]}@${H_ADDR[$i]}" exit 2>&1 || true)
+        kex=$(grep -a -o -m1 'kex: algorithm: [^ ]*' <<<"$out" | awk '{print $3}' || true)
+        name=$(first_alias "$i")
+        if [ -z "$kex" ]; then
+            echo "$name: could not connect"; rc=1
+        elif [[ "$kex" =~ (mlkem|sntrup) ]]; then
+            echo "$name: post-quantum key exchange ($kex)"
+        else
+            echo "$name: NOT post-quantum ($kex); the host or this machine's ssh is too old (ssh -V)"
+            rc=1
+        fi
+    done
+    exit "$rc"
+fi
+
+render_block() {
+    echo "$BEGIN_MARK"
+    local i
+    for i in "${!H_ALIAS[@]}"; do
+        echo "Host ${H_ALIAS[$i]//,/ }"
+        echo "    HostName ${H_ADDR[$i]}"
+        echo "    User ${H_USER[$i]}"
+        [ "${H_PORT[$i]}" = "22" ] || echo "    Port ${H_PORT[$i]}"
+        if [ "$AUTH" = "key" ]; then
+            echo "    IdentityFile \"${KEY_PATH//%/%%}\""
+            echo "    IdentitiesOnly yes"
+        fi
+        echo "    ServerAliveInterval 30"
+        echo "    ServerAliveCountMax 6"
+        echo
+    done
+    echo "$END_MARK"
+}
+
+# replace_block FILE BEGIN END  (new block on stdin): swaps out an existing
+# marked block or appends one; the rest of FILE is untouched. Backs up first.
+# Refuses a file whose markers do not pair up, since everything after a lone
+# start marker would be lost.
+replace_block() {
+    local file="$1" begin="$2" end="$3" block tmp
+    block=$(cat)
+    if [ -f "$file" ] && ! awk -v b="$begin" -v e="$end" '
+            $0 == b { if (open || seen) bad = 1; open = 1; seen = 1 }
+            $0 == e { if (!open) bad = 1; open = 0 }
+            END { exit (bad || open) }' "$file"; then
+        die "$file has a damaged session-reapers block (its start and end marker lines do not pair up). Put that right by hand; nothing was written to it"
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[dry-run] would write to $file:"
+        echo "$block"
+        return 0
+    fi
+    mkdir -p "$(dirname "$file")"
+    if [ -f "$file" ]; then
+        cp -p "$file" "$file.bak-$(date +%Y%m%d%H%M%S)"
+    fi
+    tmp=$(mktemp "$file.XXXXXX")
+    if [ -f "$file" ]; then
+        awk -v b="$begin" -v e="$end" '
+            $0 == b { skip = 1; next }
+            $0 == e { skip = 0; next }
+            !skip { print }' "$file" >"$tmp"
+        # drop trailing blank lines so repeated runs do not grow the file
+        # (awk, not `sed -i`, which differs between GNU and BSD/macOS sed)
+        awk '{ l[NR] = $0 } END { n = NR; while (n > 0 && l[n] == "") n--; for (i = 1; i <= n; i++) print l[i] }' "$tmp" >"$tmp.trim"
+        mv "$tmp.trim" "$tmp"
+    fi
+    [ ! -s "$tmp" ] || echo >>"$tmp"
+    printf '%s\n' "$block" >>"$tmp"
+    if [ -f "$file" ]; then
+        # Written through, not renamed over: keeps a symlink a symlink and
+        # leaves the file's permissions as they were.
+        cat "$tmp" >"$file"
+        rm -f "$tmp"
+    else
+        mv "$tmp" "$file"   # mktemp made it 600
+    fi
+}
+
+# --- key
+if [ "$AUTH" = "key" ]; then
+    if [ -e "$KEY_PATH" ]; then
+        echo "key $KEY_PATH exists; reusing it (never overwritten)"
+    elif [ "$DRY_RUN" = 1 ]; then
+        echo "[dry-run] would create key $KEY_PATH"
+    else
+        mkdir -p "$SSH_DIR"
+        chmod 700 "$SSH_DIR"
+        if [ "$FIDO2" = 1 ]; then
+            if grep -qi microsoft /proc/version 2>/dev/null; then
+                cat >&2 <<'NOTE'
+note: this is WSL. WSL cannot see a USB security key unless it is attached with
+usbipd-win (installed separately, on Windows, with admin rights). Without that,
+the next step fails. Alternatively run this from Windows PowerShell with
+session-reapers-setup.ps1 -Fido2, which uses Windows' own OpenSSH and token support.
+NOTE
+            fi
+            ssh-keygen -t ed25519-sk -O resident -O verify-required \
+                -C "session-reapers-$(hostname)" -f "$KEY_PATH"
+        elif [ "$NO_PASSPHRASE" = 1 ]; then
+            echo "warning: key has no passphrase; anyone who copies the file can use it" >&2
+            ssh-keygen -t ed25519 -a 100 -N "" -C "session-reapers-$(hostname)" -f "$KEY_PATH"
+        else
+            ssh-keygen -t ed25519 -a 100 -C "session-reapers-$(hostname)" -f "$KEY_PATH"
+        fi
+    fi
+fi
+
+# --- ssh config
+render_block | replace_block "$SSH_DIR/config" "$BEGIN_MARK" "$END_MARK"
+[ "$DRY_RUN" = 1 ] || echo "wrote host entries to $SSH_DIR/config"
+
+# --- install the public key (plain ssh + a script on stdin; no ssh-copy-id,
+# which is not on every platform)
+install_key() {
+    local port="$1" target="$2" pub
+    pub=$(cat "$KEY_PATH.pub")
+    [[ "$pub" =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh\.com)\ [A-Za-z0-9+/=]+(\ [A-Za-z0-9@._-]*)?$ ]] \
+        || { echo "public key line is not in the expected shape" >&2; return 1; }
+    # The heredoc is deliberately unquoted: $pub is filled in here, and the
+    # backslash-escaped variables are left for the remote shell to expand.
+    # shellcheck disable=SC2087
+    ssh -p "$port" "$target" sh -s <<REMOTE
+umask 077
+mkdir -p "\$HOME/.ssh"
+touch "\$HOME/.ssh/authorized_keys"
+# without this, a last line with no newline would be joined to the new key
+[ -z "\$(tail -c 1 "\$HOME/.ssh/authorized_keys")" ] || echo >> "\$HOME/.ssh/authorized_keys"
+k='$pub'
+grep -qxF -- "\$k" "\$HOME/.ssh/authorized_keys" || printf '%s\n' "\$k" >> "\$HOME/.ssh/authorized_keys"
+REMOTE
+}
+
+if [ "$AUTH" = "key" ] && [ "$NO_COPY" = 0 ]; then
+    for i in "${!H_ALIAS[@]}"; do
+        if [ "$DRY_RUN" = 1 ]; then
+            echo "[dry-run] would install the public key on ${H_USER[$i]}@${H_ADDR[$i]}"
+        elif ! install_key "${H_PORT[$i]}" "${H_USER[$i]}@${H_ADDR[$i]}"; then
+            echo "warning: could not install the key on $(first_alias "$i"); fix access and re-run" >&2
+        fi
+    done
+fi
+
+# --- keychain
+if [ "$KEYCHAIN" = 1 ]; then
+    command -v keychain >/dev/null 2>&1 || echo "warning: keychain is not installed (apt install keychain)" >&2
+    {
+        echo "# >>> session-reapers keychain >>>"
+        printf 'eval "$(keychain --eval --quiet %q)"\n' "$KEY_PATH"
+        echo "# <<< session-reapers keychain <<<"
+    } | replace_block "$RC_FILE" "# >>> session-reapers keychain >>>" "# <<< session-reapers keychain <<<"
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+    echo "dry-run: nothing written"
+    exit 0
+fi
+echo "done. try: ssh $(first_alias 0)   or   mosh $(first_alias 0)"
+[ "$AUTH" = "key" ] || echo "password mode: logins use each host's password; no key was made or installed"

@@ -1,0 +1,26 @@
+[Unit]
+Description=Run mosh-session-reaper every 5 minutes
+
+[Timer]
+# Cadence is OnCalendar, not the monotonic pair this used to use. OnBootSec fires
+# once per boot, and OnUnitActiveSec re-arms only relative to the service's last
+# activation in the current boot. Break that chain once -- a daemon-reload while the
+# service happens to be inactive will do it -- and the timer computes next_elapse=0,
+# goes SubState=elapsed with NextElapseUSecMonotonic=infinity, and never fires again.
+# It stays ActiveState=active and Result=success throughout, so nothing looks wrong.
+#
+# A systemctl daemon-reload does not recover a timer in that state.
+#
+# Persistent=true did not help and could not: systemd honours it only for OnCalendar=
+# timers. On a monotonic-only timer it reads like a catch-up guarantee and provides
+# none. Kept below because it now actually applies.
+#
+# OnCalendar recomputes from wall-clock forever, so it cannot wedge this way.
+OnBootSec=5min
+OnCalendar=*:0/5
+AccuracySec=1min
+Persistent=true
+Unit=mosh-session-reaper.service
+
+[Install]
+WantedBy=timers.target

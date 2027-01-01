@@ -1,0 +1,11 @@
+[Unit]
+Description=Detach all but the N least-idle clients of each terminal multiplexer (zellij, tmux, screen)
+
+[Service]
+Type=oneshot
+# Overrides: MUX_REAPER_ENABLED=0 disables reaping; MUX_REAPER_KEEP=N raises the
+# survivor count; MUX_REAPER_MUXES=zellij,tmux,screen picks the multiplexers;
+# MUX_REAPER_MIN_AGE=N is the seconds a process must have lived to take part.
+# The leading "-" makes a missing file harmless.
+EnvironmentFile=-/etc/default/mux-session-reaper
+ExecStart=/usr/local/sbin/mux-session-reaper.sh
